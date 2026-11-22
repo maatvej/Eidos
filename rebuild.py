@@ -1,20 +1,11 @@
 # filename: rebuild.py
-"""Automated zero-touch project rebuild script for FastAPI + Django + React SPA.
+"""Rebuild Eidos, preserving local data unless a reset is explicitly confirmed."""
 
-Performs a full clean rebuild of the Eidos application:
-1. Purges all Python, Vite, test, and build caches.
-2. Resets the local SQLite database and media storage.
-3. Synchronizes Python dependencies via uv.
-4. Installs and compiles the React 19 + TypeScript frontend bundle.
-5. Applies Django database migrations and collects static files.
-6. Automatically creates/resets the default admin superuser (admin/admin).
-"""
-
-import contextlib
-import os
+import argparse
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 
@@ -22,8 +13,22 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-# Configure Django settings module environment variable
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "app.core.django_settings")
+SQLITE_PATTERNS = ("dev_app.db", "test_*.db", "*.sqlite3")
+SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+BUILD_ARTIFACTS = (
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".coverage",
+    "htmlcov",
+    ".hypothesis",
+    "build",
+    "dist",
+    "frontend/dist",
+    "frontend/.vite",
+    "django_static",
+)
 
 
 def print_banner(text: str, color_code: str = "\033[1;36m") -> None:
@@ -60,110 +65,82 @@ def print_step(step_idx: int, total_steps: int, title: str) -> None:
     print(f"{cyan}[{step_idx}/{total_steps}]{reset} {bold}{title}...{reset}")
 
 
+def _require_local_directory(path: Path) -> None:
+    if path.resolve() != path or (path.exists() and not path.is_dir()):
+        raise RuntimeError(f"Expected a directory inside the checkout at {path}")
+
+
+def _remove_artifact(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _clean_sqlite_databases(base_dir: Path) -> None:
-    """Removes SQLite database files matching development patterns.
-
-    Args:
-        base_dir: Root directory path of the workspace repository.
-    """
-    db_patterns = ["dev_app.db", "dev_app.db-shm", "dev_app.db-wal", "test_*.db", "*.sqlite3"]
-    for pattern in db_patterns:
-        for db_file in base_dir.glob(pattern):
-            if db_file.is_file():
-                with contextlib.suppress(OSError):
+    for pattern in SQLITE_PATTERNS:
+        for suffix in SQLITE_SUFFIXES:
+            for db_file in base_dir.glob(pattern + suffix):
+                if db_file.is_symlink() or db_file.is_file():
                     db_file.unlink(missing_ok=True)
-                    print(f"  - Deleted database file: {db_file.name}")
+                    print(f"  - Removed {db_file.name}")
 
 
-def _clean_storage_and_profiles(base_dir: Path) -> None:
-    """Resets media storage and profiling output directories.
-
-    Args:
-        base_dir: Root directory path of the workspace repository.
-    """
+def reset_local_data(base_dir: Path) -> None:
+    """Reset the checkout's default SQLite, media, and profiling paths."""
     storage_dir = base_dir / "local_storage"
+    profiles_dir = base_dir / "profiles"
+    _require_local_directory(storage_dir)
+    _require_local_directory(profiles_dir)
+
+    _clean_sqlite_databases(base_dir)
     if storage_dir.exists():
         for item in storage_dir.iterdir():
-            if item.name == ".gitkeep":
-                continue
-            if item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-            else:
-                item.unlink(missing_ok=True)
-        print("  - Cleaned local media storage (local_storage/)")
+            if item.name != ".gitkeep":
+                _remove_artifact(item)
     else:
-        storage_dir.mkdir(parents=True, exist_ok=True)
+        storage_dir.mkdir(exist_ok=True)
         (storage_dir / ".gitkeep").touch()
 
-    profiles_dir = base_dir / "profiles"
     if profiles_dir.exists():
-        shutil.rmtree(profiles_dir, ignore_errors=True)
-        print("  - Removed profiling output directory (profiles/)")
-
-    django_static_dir = base_dir / "django_static"
-    if django_static_dir.exists():
-        shutil.rmtree(django_static_dir, ignore_errors=True)
-        print("  - Cleaned Django collected static directory (django_static/)")
+        shutil.rmtree(profiles_dir)
+    print("  - Reset local_storage/ and profiles/")
 
 
-def _clean_python_caches(base_dir: Path) -> None:
-    """Removes Python bytecode, build artifacts, and test runner caches.
+def clean_build_artifacts(base_dir: Path) -> None:
+    """Remove known build outputs and Python bytecode caches in source trees."""
+    artifacts = [base_dir / name for name in BUILD_ARTIFACTS]
+    for source in ("app", "alembic", "tests"):
+        source_dir = base_dir / source
+        if source_dir.resolve() == source_dir:
+            artifacts.extend(source_dir.rglob("__pycache__"))
 
-    Args:
-        base_dir: Root directory path of the workspace repository.
-    """
-    cache_dir_names = {
-        "__pycache__",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".mypy_cache",
-        ".coverage",
-        "htmlcov",
-        ".hypothesis",
-        "build",
-        "dist",
-    }
-    for item in base_dir.rglob("*"):
-        if "node_modules" in item.parts or ".venv" in item.parts:
-            continue
-        if item.is_dir() and item.name in cache_dir_names:
-            shutil.rmtree(item, ignore_errors=True)
-        elif item.is_file() and item.suffix in (".pyc", ".pyo", ".pyd"):
-            item.unlink(missing_ok=True)
-
-    print("  - Cleared Python bytecode and testing caches")
+    for artifact in artifacts:
+        if artifact.resolve() == artifact:
+            _remove_artifact(artifact)
 
 
-def _clean_frontend_artifacts(base_dir: Path) -> None:
-    """Purges frontend distribution bundle and Vite cache directories.
-
-    Args:
-        base_dir: Root directory path of the workspace repository.
-    """
-    dist_dir = base_dir / "frontend" / "dist"
-    if dist_dir.exists():
-        shutil.rmtree(dist_dir, ignore_errors=True)
-        print("  - Removed frontend distribution build (frontend/dist/)")
-
-    vite_cache_dir = base_dir / "frontend" / ".vite"
-    if vite_cache_dir.exists():
-        shutil.rmtree(vite_cache_dir, ignore_errors=True)
-        print("  - Removed Vite cache (frontend/.vite/)")
+def describe_data_reset(base_dir: Path) -> str:
+    return (
+        f"Full reset will permanently delete data in {base_dir}\n"
+        f"  - Root SQLite files matching {', '.join(SQLITE_PATTERNS)} "
+        "and their -wal, -shm, and -journal files. This removes local accounts and job records.\n"
+        "  - Contents of local_storage/ except .gitkeep, including audio uploads and exports.\n"
+        "  - The profiles/ directory and its profiling results.\n"
+        "  - Generated caches, frontend/dist/, and django_static/.\n"
+        "Stop Eidos and its workers and back up any data you need before continuing."
+    )
 
 
-def clean_caches_and_database(base_dir: Path) -> None:
-    """Coordinates the removal of temporary files, database files, and caches.
-
-    Args:
-        base_dir: Root directory path of the workspace repository.
-
-    Example:
-        >>> clean_caches_and_database(Path("."))
-    """
-    _clean_sqlite_databases(base_dir)
-    _clean_storage_and_profiles(base_dir)
-    _clean_python_caches(base_dir)
-    _clean_frontend_artifacts(base_dir)
+def confirm_data_reset(base_dir: Path) -> bool:
+    print(describe_data_reset(base_dir), file=sys.stderr)
+    if not sys.stdin.isatty():
+        print("A data reset requires an interactive terminal.", file=sys.stderr)
+        return False
+    try:
+        return input("Type RESET to confirm deletion. ") == "RESET"
+    except (EOFError, KeyboardInterrupt):
+        return False
 
 
 def sync_python_dependencies() -> None:
@@ -187,7 +164,9 @@ def sync_python_dependencies() -> None:
     cmd = [uv_bin, "sync", "--all-extras"]
     result = subprocess.run(cmd, cwd=BASE_DIR, check=False)
     if result.returncode != 0:
-        raise RuntimeError(f"Failed to sync Python dependencies via uv (exit code {result.returncode})")
+        raise RuntimeError(
+            f"Failed to sync Python dependencies via uv (exit code {result.returncode})"
+        )
     print("  -> Python virtualenv & dependencies synced successfully.")
 
 
@@ -227,136 +206,88 @@ def rebuild_frontend(frontend_dir: Path) -> None:
 
 
 def run_database_migrations_and_static() -> None:
-    """Initializes Django ORM, applies database migrations, and collects static files.
-
-    Raises:
-        RuntimeError: If Django setup, migration, or static collection fails.
-
-    Example:
-        >>> run_database_migrations_and_static()
-    """
-    try:
-        import django
-        from django.core.management import call_command
-
-        django.setup()
-        print("  - Applying Django database migrations...")
-        call_command("makemigrations", "db", verbosity=0)
-        call_command("migrate", interactive=False, verbosity=1)
-        print("  - Collecting Django static assets...")
-        call_command("collectstatic", interactive=False, verbosity=0)
-        print("  -> Database migrations & static assets collected successfully.")
-    except Exception as exc:
-        raise RuntimeError(f"Django setup or migration failed: {exc}") from exc
+    """Apply existing migrations and collect assets using the synced environment."""
+    django_command = ["uv", "run", "--no-sync", "python", "manage.py"]
+    subprocess.run([*django_command, "migrate", "--no-input"], cwd=BASE_DIR, check=True)
+    subprocess.run(
+        [*django_command, "collectstatic", "--no-input", "--verbosity", "0"],
+        cwd=BASE_DIR,
+        check=True,
+    )
 
 
-def create_or_reset_superuser(
-    username: str = "admin",
-    password: str = "admin",
-    email: str = "admin@example.com",
-) -> None:
-    """Creates or updates the default Django superuser with admin privileges.
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--reset-data",
+        action="store_true",
+        help="Clean build artifacts and erase local SQLite, media and profiles after confirmation.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the planned rebuild without modifying files or running build commands.",
+    )
+    args = parser.parse_args(argv)
 
-    Args:
-        username: Administrator username (default: 'admin').
-        password: Administrator password (default: 'admin').
-        email: Administrator email address (default: 'admin@example.com').
-
-    Raises:
-        RuntimeError: If user model creation or update fails.
-
-    Example:
-        >>> create_or_reset_superuser("admin", "admin", "admin@example.com")
-    """
-    try:
-        from django.contrib.auth import get_user_model
-
-        User = get_user_model()
-        user, created = User.objects.get_or_create(
-            username=username,
-            defaults={
-                "email": email,
-                "is_superuser": True,
-                "is_staff": True,
-                "is_active": True,
-            },
+    if args.dry_run:
+        print(
+            "Dry run. Would sync dependencies, build the frontend, migrate and collect static files."
         )
-        user.set_password(password)
-        user.is_superuser = True
-        user.is_staff = True
-        user.is_active = True
-        user.email = email
-        user.save()
-
-        # Synchronize Django Allauth EmailAddress table if allauth is installed
-        with contextlib.suppress(Exception):
-            from allauth.account.models import EmailAddress
-
-            EmailAddress.objects.update_or_create(
-                user=user,
-                email=email,
-                defaults={"verified": True, "primary": True},
-            )
-
-        action = "Created new" if created else "Updated existing"
-        print(f"  -> {action} superuser '{username}' with password '{password}' (Email: {email})")
-    except Exception as exc:
-        raise RuntimeError(f"Failed to create/reset superuser: {exc}") from exc
-
-
-def main() -> None:
-    """Main orchestration entry point for zero-touch project rebuilding."""
-    print_banner("EIDOS AI PLATFORM — ZERO-TOUCH CLEAN REBUILD", "\033[1;36m")
-
-    total_steps = 5
+        if args.reset_data:
+            print(describe_data_reset(BASE_DIR))
+        else:
+            print("Would keep local SQLite files, media, profiles and existing accounts.")
+        return 0
 
     try:
-        # Step 1: Cache and DB cleanup
-        print_step(1, total_steps, "Purging Caches, Artifacts, and SQLite Database")
-        clean_caches_and_database(BASE_DIR)
-        print("  -> Cleanup complete.\n")
+        for directory in (FRONTEND_DIR, FRONTEND_DIR / "dist", BASE_DIR / "django_static"):
+            _require_local_directory(directory)
+        if args.reset_data:
+            _require_local_directory(BASE_DIR / "local_storage")
+            _require_local_directory(BASE_DIR / "profiles")
+            if not confirm_data_reset(BASE_DIR):
+                print("Rebuild cancelled. Local data preserved.", file=sys.stderr)
+                return 1
 
-        # Step 2: Python virtualenv & dependencies via uv
-        print_step(2, total_steps, "Syncing Python Dependencies via uv")
+        print_banner("EIDOS FULL REBUILD WITH DATA RESET" if args.reset_data else "EIDOS REBUILD")
+        total_steps = 4 if args.reset_data else 3
+        print_step(1, total_steps, "Syncing Python Dependencies via uv")
         sync_python_dependencies()
-        print("")
 
-        # Step 3: Frontend compilation
-        print_step(3, total_steps, "Installing & Compiling React 19 SPA Frontend")
+        print_step(2, total_steps, "Installing & Compiling React 19 SPA Frontend")
+        if args.reset_data:
+            clean_build_artifacts(BASE_DIR)
         rebuild_frontend(FRONTEND_DIR)
-        print("")
 
-        # Step 4: Django migrations & static collection
-        print_step(4, total_steps, "Applying Database Migrations & Collecting Static Files")
+        if args.reset_data:
+            print_step(3, total_steps, "Resetting Local SQLite, Media and Profiles")
+            reset_local_data(BASE_DIR)
+
+        print_step(
+            total_steps, total_steps, "Applying Database Migrations & Collecting Static Files"
+        )
         run_database_migrations_and_static()
-        print("")
 
-        # Step 5: Create superuser
-        print_step(5, total_steps, "Creating Default Admin Superuser (admin / admin)")
-        create_or_reset_superuser("admin", "admin", "admin@example.com")
-        print("")
-
-        # Completion summary
         green = "\033[1;32m"
         bold = "\033[1m"
         reset = "\033[0m"
         print_banner("PROJECT REBUILD COMPLETED SUCCESSFULLY!", green)
-        print(f"{bold}Ready to start the platform locally:{reset}")
+        print(f"{bold}Start the platform locally with{reset}")
         print(f"  {green}uv run python run_local.py{reset}\n")
-        print(f"{bold}Default Credentials:{reset}")
-        print("  Username: \033[1;33madmin\033[0m")
-        print("  Password: \033[1;33madmin\033[0m\n")
-        print(f"{bold}Access Points:{reset}")
+        print("Create a Django superuser if needed with uv run python manage.py createsuperuser.")
+        print(f"\n{bold}Access Points{reset}")
         print("  - Web Application:       http://localhost:8000/")
         print("  - Django Admin Panel:    http://localhost:8000/admin/")
         print("  - FastAPI Swagger Docs:  http://localhost:8000/docs\n")
+        return 0
 
     except Exception as exc:
         red = "\033[1;31m"
         reset = "\033[0m"
-        print(f"\n{red}[ERROR] Rebuild failed:{reset} {exc}\n", file=sys.stderr)
-        sys.exit(1)
+        print(f"\n{red}[ERROR] Rebuild failed.{reset} {exc}\n", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -18,22 +18,26 @@
 
 ## Quick Start (Zero-Dependency Local Dev with uv & npm)
 
-Clone the repository and run the zero-touch rebuild script (cleans caches, resets database, syncs uv/npm, builds React frontend, and creates `admin`/`admin` superuser):
+The default rebuild synchronizes Python and frontend dependencies, builds the React app, and applies existing Django migrations. It preserves the local SQLite files, uploads, exports, profiles, and administrator accounts.
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/maatvej/Eidos.git
 cd Eidos
 
-# 2. Full clean rebuild (Zero-Touch)
+# 2. Rebuild with local data preserved
 # macOS / Linux:
 ./rebuild.sh
 # Windows / Cross-platform:
-uv run python rebuild.py
+python rebuild.py
 
 # 3. Launch unified server (Hot-reload enabled)
 uv run python run_local.py
 ```
+
+For a fresh database, follow [Create Django Superuser](#4-create-django-superuser) if you need access to `/admin/`.
+
+Use `./rebuild.sh --dry-run --reset-data` or `python rebuild.py --dry-run --reset-data` to preview a full reset. To reset a disposable checkout, stop Eidos and its workers, back up the data, run the same command without `--dry-run`, and type `RESET` in the terminal. The reset permanently deletes matching root SQLite files and their sidecar files, media in `local_storage/`, and profiling data in `profiles/`. See the [rebuild guide](rebuild_FAQ.md) for exact paths and safe verification commands.
 
 ### Access URLs
 
@@ -144,11 +148,14 @@ npm --prefix frontend run dev
 > Access the live-reloading UI at **[http://localhost:5173/](http://localhost:5173/)** (API, auth, admin, and static routes are automatically proxied to port `8000` via [`frontend/vite.config.ts`](frontend/vite.config.ts)).
 
 ### 4. Create Django Superuser
-To access the Django Admin panel at `/admin/`:
+
+To set up access to `/admin/`, enter a username and a unique password in Django's interactive prompt.
 
 ```bash
 uv run python manage.py createsuperuser
 ```
+
+If an older rebuild created `admin` with the default password, rotate it on that database with `uv run python manage.py changepassword admin` before exposing the instance or reusing the database outside local development.
 
 ---
 

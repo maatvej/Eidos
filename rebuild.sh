@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# EIDOS PLATFORM — ZERO-TOUCH LOCAL REBUILD SCRIPT (macOS / Linux)
+# EIDOS PLATFORM — LOCAL REBUILD SCRIPT (macOS / Linux)
 # ==============================================================================
-# Complete clean rebuild:
-#  1. Purges all Python/Vite/pytest caches and resets SQLite database.
-#  2. Checks & auto-installs uv / validates Node.js & npm.
-#  3. Synchronizes Python dependencies via uv sync.
-#  4. Rebuilds React 19 + TypeScript + Tailwind SPA bundle.
-#  5. Runs Django database migrations & collects static files.
-#  6. Creates/resets default superuser (admin / admin).
+# Checks local prerequisites and passes rebuild options to rebuild.py.
+# The default preserves local data. Pass --reset-data for a confirmed reset.
 # ==============================================================================
 
 set -euo pipefail
@@ -16,7 +11,6 @@ set -euo pipefail
 # ANSI color codes
 CYAN='\033[1;36m'
 BLUE='\033[1;34m'
-GREEN='\033[1;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 BOLD='\033[1m'
@@ -26,14 +20,20 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Help and previews can run with the system Python before checking build tools.
+for option in "$@"; do
+    case "$option" in
+        -h|--help|--dry-run)
+            exec python3 rebuild.py "$@"
+            ;;
+    esac
+done
+
 echo -e "\n${CYAN}===========================================================================${NC}"
-echo -e "  ${BOLD}EIDOS AI PLATFORM — FULL CLEAN REBUILD (macOS / Linux)${NC}"
+echo -e "  ${BOLD}EIDOS AI PLATFORM — LOCAL REBUILD (macOS / Linux)${NC}"
 echo -e "${CYAN}===========================================================================${NC}\n"
 
-# ------------------------------------------------------------------------------
-# 1. Environment & Prerequisites Validation
-# ------------------------------------------------------------------------------
-echo -e "${BLUE}[1/5]${NC} ${BOLD}Checking system prerequisites...${NC}"
+echo -e "${BLUE}${BOLD}Checking system prerequisites...${NC}"
 
 # Check Node.js and npm
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
@@ -71,12 +71,5 @@ fi
 
 echo -e "  -> System prerequisites verified.\n"
 
-# ------------------------------------------------------------------------------
-# 2. Run Python Rebuild Orchestrator via uv
-# ------------------------------------------------------------------------------
-echo -e "${BLUE}[2/5]${NC} ${BOLD}Executing clean rebuild via Python & uv...${NC}"
-
-# Execute rebuild.py using uv
-uv run python rebuild.py
-
-echo -e "${GREEN}${BOLD}✓ Project rebuild finished successfully!${NC}\n"
+# rebuild.py runs uv sync after confirming any requested reset.
+exec uv run --no-sync python rebuild.py "$@"
